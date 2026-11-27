@@ -8,7 +8,7 @@ on:
       - '.github/workflows/build.yml'
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -39,3 +39,13 @@ jobs:
           name: PotatoCam-TEST3-A9_B_V1_3
           path: output/
           if-no-files-found: error
+      - name: Publish verified firmware as a public prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: test3-${{ github.run_number }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" output/PotatoCam-A9-OV7691-TEST3_crc.bin output/SHA256SUMS.txt output/verification.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "PotatoCam TEST 3 ($RELEASE_TAG)" \
+            --notes "Experimental application-only firmware for BK7252 / A9_B_V1_3 / OV7691. CRC verified by CI. Hardware testing required. Flash at 0x11000; preserve bootloader. Audio and SD not implemented."
