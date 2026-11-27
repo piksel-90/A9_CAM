@@ -1,0 +1,448 @@
+#include "app/camera_web.h"
+
+#include <stdint.h>
+#include <stdio.h>
+
+#include "FreeRTOS.h"
+#include "task.h"
+
+#include "platform/http_server.h"
+#include "platform/http_server_defaults.h"
+
+#include "board.h"
+#include "device/camera.h"
+
+#include "app/config.h"
+#include "app/config_json.h"
+#include "app/main_task.h"
+#include "app/version.h"
+#include "hardware/wdt.h"
+#include "wifi/scan.h"
+#include "wifi/sta.h"
+
+#define HTTP_PORT    80
+#define HTTP_WORKERS 2
+#define POLL_MS      5
+// Without frames nothing is sent, so a closed connection would go unnoticed and hold the stream.
+#define FRAME_IDLE_MS 3000
+
+#define FRAME_MIN_BYTES (24 * 1024)
+#define FRAME_MAX_BYTES 47104
+#define SLOT_BYTES      (48 * 1024)
+#define SLOT_COUNT      2
+
+#define BOUNDARY "frame"
+
+// The built frontend, gzipped, generated from frontend/dist/index.html.gz.
+extern "C" const unsigned char page_app[];
+extern "C" const unsigned      page_app_size;
+
+static void serve_app(__unused const http_request_t *request, http_response_t *response, __unused void *user) {
+    http_response_set_content_type(response, "text/html");
+    http_response_set_content_encoding(response, "gzip");
+    http_respond_binary(response, page_app, page_app_size);
+}
+
+#ifdef CAMERA_I2C
+struct Tuning { unsigned quality, adaptive, low_latency, mirror; };
+struct Metrics { uint32_t sent, bytes, elapsed, length, marker, buffer, stale, recoveries, send_ms, target, active, nodelay; };
+static Tuning g_tune{2,1,1,0};
+static Metrics g_metrics{};
+struct Camera { alignas(4) uint8_t frame_buf[64]; alignas(8) uint8_t slots[3*32*1024]; bool streaming; };
+static Camera g_camera{};
+static constexpr uint32_t lower[]={8*1024,12*1024,16*1024};
+static constexpr uint32_t upper[]={16*1024,24*1024,30*1024};
+static void publish(const Metrics &m) { taskENTER_CRITICAL(); g_metrics=m; taskEXIT_CRITICAL(); }
+static bool start_video(Camera *c, const Tuning &t, unsigned q) {
+    const camera_config_t config={.sensor="ov7691",.frame_buf=c->frame_buf,.frame_buf_size=sizeof(c->frame_buf),.frame_min_bytes=lower[q],.frame_max_bytes=upper[q]};
+    int rc=camera_start(&config);
+    if(rc==0)rc=camera_sensor_write(0x0c,t.mirror?0x56:0x16);
+    if(rc==0){const camera_stream_config_t stream={.slots=c->slots,.slot_size=32*1024,.slot_count=3,.on_frame=nullptr};rc=camera_stream_start(&stream);}
+    if(rc!=0){printf("[http] start failed: %s\r\n",camera_strerror(rc));camera_stop();return false;}
+    return true;
+}
+static void add_diag(Metrics &m,const camera_diag_t &d){m.length+=d.length;m.marker+=d.marker;m.buffer+=d.buffer;}
+static void serve_stream(__unused const http_request_t *req,http_response_t *response,void *user){
+    auto *c=static_cast<Camera *>(user);Tuning t;
+    taskENTER_CRITICAL();bool busy=c->streaming;if(!busy)c->streaming=true;t=g_tune;taskEXIT_CRITICAL();
+    if(busy){http_response_set_status(response,503);http_respond_string(response,"stream busy");return;}
+    Metrics m{};unsigned q=t.quality;m.target=upper[q];
+    if(start_video(c,t,q)){
+        m.active=1;if(t.low_latency)m.nodelay=http_response_low_latency(response)?1u:0u;
+        http_response_set_content_type(response,"multipart/x-mixed-replace; boundary=frame");
+        http_response_omit_content_length(response);
+        TickType_t begin=xTaskGetTickCount(),last=begin,sample=begin,last_publish=begin;
+        uint32_t previous_buf=0,previous_sent=0,previous_send_ms=0,good_windows=0;
+        bool retried=false,running=true;Metrics total{};
+        for(;;){
+            TickType_t now=xTaskGetTickCount();camera_diag_t d{};camera_stream_diag(&d);
+            m.length=total.length+d.length;m.marker=total.marker+d.marker;m.buffer=total.buffer+d.buffer;m.elapsed=pdTICKS_TO_MS(now-begin);
+            if(now-last_publish>=pdMS_TO_TICKS(500)){publish(m);last_publish=now;}
+            if(t.adaptive && now-sample>=pdMS_TO_TICKS(2000)){
+                uint32_t drops=m.buffer-previous_buf,sent=m.sent-previous_sent,duration=m.send_ms-previous_send_ms;
+                if(drops>sent || (sent && duration/sent>100)){if(q>0)--q;good_windows=0;}
+                else if(sent && drops==0 && duration/sent<60){if(++good_windows>=3){if(q<t.quality)++q;good_windows=0;}}
+                else good_windows=0;
+                camera_stream_target(lower[q],upper[q]);m.target=upper[q];
+                previous_buf=m.buffer;previous_sent=m.sent;previous_send_ms=m.send_ms;sample=now;
+            }
+            camera_frame_t f;
+            if(camera_stream_get(&f)!=0){
+                if(now-last>=pdMS_TO_TICKS(FRAME_IDLE_MS)){
+                    if(retried)break;
+                    retried=true;++m.recoveries;camera_stream_stop();camera_stream_diag(&d);add_diag(total,d);camera_stop();running=false;
+                    printf("[http] no frames; reset\r\n");
+                    if(!start_video(c,t,q))break;
+                    running=true;last=xTaskGetTickCount();
+                }else vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+                continue;
+            }
+            camera_frame_t newer;while(camera_stream_get(&newer)==0){camera_stream_release(&f);f=newer;++m.stale;}
+            last=xTaskGetTickCount();char part[96];
+            int n=snprintf(part,sizeof(part),"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",static_cast<unsigned>(f.size));
+            TickType_t send_start=xTaskGetTickCount();http_response_set_more(response,true);
+            bool ok=n>0 && n<static_cast<int>(sizeof(part)) && http_respond_binary(response,part,n) && http_respond_binary(response,f.data,f.size);
+            http_response_set_more(response,false);ok=ok && http_respond_string(response,"\r\n");
+            m.send_ms+=pdTICKS_TO_MS(xTaskGetTickCount()-send_start);
+            if(ok){++m.sent;m.bytes+=f.size;retried=false;}camera_stream_release(&f);if(!ok)break;
+        }
+        if(running){camera_stream_stop();camera_diag_t d{};camera_stream_diag(&d);add_diag(total,d);camera_stop();}
+        m.length=total.length;m.marker=total.marker;m.buffer=total.buffer;m.elapsed=pdTICKS_TO_MS(xTaskGetTickCount()-begin);m.active=0;
+        printf("[T3] sent=%lu dma=%lu buf=%lu jpg=%lu stale=%lu resets=%lu\r\n",(unsigned long)m.sent,(unsigned long)m.length,(unsigned long)m.buffer,(unsigned long)m.marker,(unsigned long)m.stale,(unsigned long)m.recoveries);
+    }else{http_response_set_status(response,503);http_respond_string(response,"camera start failed");}
+    publish(m);taskENTER_CRITICAL();c->streaming=false;taskEXIT_CRITICAL();
+}
+static void serve_camera_stats(__unused const http_request_t *req,http_response_t *r,__unused void *user){
+    Metrics m;Tuning t;taskENTER_CRITICAL();m=g_metrics;t=g_tune;taskEXIT_CRITICAL();
+    char b[512];
+    int n=snprintf(b,sizeof(b),"{\"sent\":%lu,\"bytes\":%lu,\"ms\":%lu,\"dma\":%lu,\"jpg\":%lu,\"buf\":%lu,\"stale\":%lu,\"resets\":%lu,\"send_ms\":%lu,\"target\":%lu,\"active\":%lu,\"nodelay\":%lu,\"quality\":%u,\"adaptive\":%u,\"low_latency\":%u,\"mirror\":%u}",(unsigned long)m.sent,(unsigned long)m.bytes,(unsigned long)m.elapsed,(unsigned long)m.length,(unsigned long)m.marker,(unsigned long)m.buffer,(unsigned long)m.stale,(unsigned long)m.recoveries,(unsigned long)m.send_ms,(unsigned long)m.target,(unsigned long)m.active,(unsigned long)m.nodelay,t.quality,t.adaptive,t.low_latency,t.mirror);
+    if(n<=0 || n>=static_cast<int>(sizeof(b))){http_response_set_status(r,500);http_respond_string(r,"stats overflow");return;}
+    http_response_set_content_type(r,"application/json");http_respond_binary(r,b,n);
+}
+static void serve_camera_tune(const http_request_t *req,http_response_t *r,__unused void *user){
+    char b[7];
+    if(req->content_length!=sizeof(b) || http_request_read_body(req,b,sizeof(b))!=static_cast<int>(sizeof(b)) ||
+        b[0]<'0'||b[0]>'2'||b[1]!=' '||b[2]<'0'||b[2]>'1'||b[3]!=' '||b[4]<'0'||b[4]>'1'||b[5]!=' '||b[6]<'0'||b[6]>'1'){
+        http_response_set_status(r,400);http_respond_string(r,"bad tuning");return;
+    }
+    Tuning t{unsigned(b[0]-'0'),unsigned(b[2]-'0'),unsigned(b[4]-'0'),unsigned(b[6]-'0')};
+    taskENTER_CRITICAL();g_tune=t;taskEXIT_CRITICAL();http_response_set_content_type(r,"text/plain");http_respond_string(r,"applied to next stream; RAM only");
+}
+#endif // CAMERA_I2C
+
+// The config as JSON, with room for every field written at its longest.
+#define CONFIG_JSON_MAX 1024
+
+static void respond_error(http_response_t *response, int status, const char *message) {
+    http_response_set_status(response, status);
+    http_response_set_content_type(response, "text/plain");
+    http_respond_string(response, message);
+}
+
+static void respond_config(http_response_t *response, char *buf) {
+    Config snapshot;
+    taskENTER_CRITICAL();
+    snapshot = g_config;
+    taskEXIT_CRITICAL();
+
+    const size_t length = config_to_json(snapshot, buf, CONFIG_JSON_MAX);
+    if (length == 0) {
+        respond_error(response, 500, "config does not fit");
+        return;
+    }
+
+    http_response_set_content_type(response, "application/json");
+    http_respond_binary(response, buf, static_cast<uint32_t>(length));
+}
+
+static void serve_settings_get(__unused const http_request_t *request, http_response_t *response, __unused void *user) {
+    char *buf = static_cast<char *>(pvPortMalloc(CONFIG_JSON_MAX));
+    if (!buf) {
+        respond_error(response, 500, "out of memory");
+        return;
+    }
+
+    respond_config(response, buf);
+    vPortFree(buf);
+}
+
+// Replaces g_config with the body, stores it, and tells the main task.
+static void serve_settings_post(const http_request_t *request, http_response_t *response, __unused void *user) {
+    const uint32_t length = request->content_length;
+    if (length == 0) {
+        respond_error(response, 400, "empty body");
+        return;
+    }
+    if (length >= CONFIG_JSON_MAX) {
+        respond_error(response, 413, "body too large");
+        return;
+    }
+
+    char *buf = static_cast<char *>(pvPortMalloc(CONFIG_JSON_MAX));
+    if (!buf) {
+        respond_error(response, 500, "out of memory");
+        return;
+    }
+
+    Config next;
+    taskENTER_CRITICAL();
+    next = g_config;
+    taskEXIT_CRITICAL();
+
+    if (http_request_read_body(request, buf, length) != static_cast<int>(length) ||
+        !config_from_json(buf, length, next)) {
+        respond_error(response, 400, "invalid config");
+        vPortFree(buf);
+        return;
+    }
+
+    taskENTER_CRITICAL();
+    g_config = next;
+    taskEXIT_CRITICAL();
+
+    main_task_config_changed();
+
+    const int error = config_save();
+    if (error) {
+        printf("[http] config not stored: %d\r\n", error);
+        respond_error(response, 500, "config applied but not stored");
+    } else {
+        respond_config(response, buf);
+    }
+    vPortFree(buf);
+}
+
+struct IpText {
+    char text[16];
+};
+
+// An address in host byte order as dotted decimal.
+static IpText format_ip(const uint32_t address) {
+    IpText out;
+    snprintf(out.text, sizeof(out.text), "%u.%u.%u.%u", static_cast<unsigned>(address >> 24),
+             static_cast<unsigned>((address >> 16) & 0xff), static_cast<unsigned>((address >> 8) & 0xff),
+             static_cast<unsigned>(address & 0xff));
+    return out;
+}
+
+// The station address as a JSON object, or "null" while it has none.
+#define NETWORK_JSON_MAX 96
+
+static void format_network(char *out, const size_t size) {
+    uint32_t ip, mask, gw;
+    if (wifi_sta_get_address(&ip, &mask, &gw)) {
+        snprintf(out, size, "{\"ip\": \"%s\", \"mask\": \"%s\", \"gw\": \"%s\"}", format_ip(ip).text,
+                 format_ip(mask).text, format_ip(gw).text);
+    } else {
+        snprintf(out, size, "null");
+    }
+}
+
+static void serve_system_info(__unused const http_request_t *request, http_response_t *response, __unused void *user) {
+    char network[NETWORK_JSON_MAX];
+    format_network(network, sizeof(network));
+
+    char buf[200];
+    snprintf(buf, sizeof(buf), "{\"version\": \"%s\",\"board\": \"%s\",\"network\": %s}", get_version(),
+             get_board_name(), network);
+
+    http_response_set_content_type(response, "application/json");
+    http_respond_string(response, buf);
+}
+
+static void set_config(const Config &config) {
+    taskENTER_CRITICAL();
+    g_config = config;
+    taskEXIT_CRITICAL();
+}
+
+// How long a new network gets to hand out an address.
+#define SETUP_CONNECT_SECONDS 30
+
+// Joins the network named in the body ({"sta_ssid", "sta_password"}) while the access point stays up.
+// On success it stores the station config, answers with the new address, and only then takes the
+// access point down. On failure the old config comes back and nothing is stored.
+static void serve_setup(const http_request_t *request, http_response_t *response, __unused void *user) {
+    const uint32_t length = request->content_length;
+    if (length == 0) {
+        respond_error(response, 400, "empty body");
+        return;
+    }
+    if (length >= CONFIG_JSON_MAX) {
+        respond_error(response, 413, "body too large");
+        return;
+    }
+
+    char *buf = static_cast<char *>(pvPortMalloc(CONFIG_JSON_MAX));
+    if (!buf) {
+        respond_error(response, 500, "out of memory");
+        return;
+    }
+
+    Config backup;
+    taskENTER_CRITICAL();
+    backup = g_config;
+    taskEXIT_CRITICAL();
+
+    Config     trial = backup;
+    const bool ok    = http_request_read_body(request, buf, length) == static_cast<int>(length) &&
+                    config_from_json(buf, length, trial) && trial.sta_ssid[0] != '\0';
+    vPortFree(buf);
+    if (!ok) {
+        respond_error(response, 400, "invalid ssid or password");
+        return;
+    }
+    trial.sta_enabled = true;
+
+    if (backup.sta_enabled) {
+        // A station that is already up on another network has to be taken down first.
+        Config off      = backup;
+        off.sta_enabled = false;
+        set_config(off);
+        main_task_config_changed();
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        wifi_sta_stop();
+    }
+
+    set_config(trial);
+    main_task_config_changed();
+
+    for (int i = 0; i < SETUP_CONNECT_SECONDS; i++) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!wifi_sta_get_address(nullptr, nullptr, nullptr)) continue;
+
+        trial.ap_enabled = false;
+        set_config(trial);
+        const int error = config_save();
+        if (error) {
+            printf("[http] setup not stored: %d\r\n", error);
+            trial.ap_enabled = true;
+            set_config(trial);
+            respond_error(response, 500, "connected but not stored");
+            return;
+        }
+
+        char network[NETWORK_JSON_MAX];
+        format_network(network, sizeof(network));
+        char body[NETWORK_JSON_MAX + 40];
+        snprintf(body, sizeof(body), "{\"success\": true, \"network\": %s}", network);
+
+        http_response_set_content_type(response, "application/json");
+        http_respond_string(response, body);
+
+        // Gives the answer time to reach the client before the access point goes down.
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        main_task_config_changed();
+        return;
+    }
+
+    wifi_sta_stop();
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    set_config(backup);
+    main_task_config_changed();
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    respond_error(response, 504, "could not connect");
+}
+
+// The scan JSON with room for 24 networks at their longest.
+#define SCAN_JSON_MAX 4096
+
+// Sweeps every channel and answers with the networks found. Blocks this worker for the whole sweep.
+static void serve_scan(__unused const http_request_t *request, http_response_t *response, __unused void *user) {
+    char *buf = static_cast<char *>(pvPortMalloc(SCAN_JSON_MAX));
+    if (!buf) {
+        respond_error(response, 500, "out of memory");
+        return;
+    }
+
+    Shared<Promise<ScanResult>> promise = wifi_scan(nullptr);
+    if (promise.empty()) {
+        respond_error(response, 503, "scan not started");
+        vPortFree(buf);
+        return;
+    }
+
+    Owned<ScanResult> result = promise->await();
+    if (result.empty()) {
+        respond_error(response, 500, "scan produced no result");
+        vPortFree(buf);
+        return;
+    }
+
+    const size_t length = scan_to_json(*result, buf, SCAN_JSON_MAX);
+    if (length == 0) {
+        respond_error(response, 500, "scan does not fit");
+    } else {
+        http_response_set_content_type(response, "application/json");
+        http_respond_binary(response, buf, static_cast<uint32_t>(length));
+    }
+    vPortFree(buf);
+}
+
+static void serve_system_reboot(__unused const http_request_t *request, http_response_t *response,
+                                __unused void *user) {
+    http_response_set_status(response, 200);
+    http_response_set_content_type(response, "application/json");
+    http_respond_string(response, "{\"success\": true}");
+
+    printf("\r\nreboot system\r\n");
+    vTaskDelay(pdMS_TO_TICKS(200));
+
+    taskENTER_CRITICAL();
+    wdt_reboot(1000);
+    taskEXIT_CRITICAL();
+}
+
+static void serve_system_reset(__unused const http_request_t *request, http_response_t *response, __unused void *user) {
+    const auto success = config_reset() == 0;
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    http_response_set_status(response, 200);
+    http_response_set_content_type(response, "application/json");
+    http_respond_string(response, success ? "{\"success\": true}" : "{\"success\": false}");
+
+    vTaskDelay(pdMS_TO_TICKS(200));
+
+    main_task_config_changed();
+}
+
+void camera_web_start() {
+    static constexpr http_route_t routes[] = {
+        {"GET", "/favicon.ico", http_default_404, nullptr},
+        // pages
+        {"GET", "/", serve_app, nullptr},
+        {"GET", "/camera", serve_app, nullptr},
+        {"GET", "/system", serve_app, nullptr},
+        {"GET", "/join", serve_app, nullptr},
+        // api
+        {"GET", "/settings.json", serve_settings_get, nullptr},
+        {"POST", "/settings", serve_settings_post, nullptr},
+        {"GET", "/system.json", serve_system_info, nullptr},
+        {"GET", "/scan.json", serve_scan, nullptr},
+        {"POST", "/setup", serve_setup, nullptr},
+        {"POST", "/reboot", serve_system_reboot, nullptr},
+        {"POST", "/reset", serve_system_reset, nullptr},
+#ifdef CAMERA_I2C
+        // camera stream
+        {"GET", "/stream", serve_stream, &g_camera},
+        {"GET", "/camera-stats.json", serve_camera_stats, nullptr},
+        {"POST", "/camera-tune", serve_camera_tune, nullptr},
+#endif
+        {nullptr, nullptr, nullptr, nullptr},
+    };
+
+    constexpr http_server_config_t config = {
+        .port        = HTTP_PORT,
+        .workers     = HTTP_WORKERS,
+        .stack_words = (configMINIMAL_STACK_SIZE * 6),
+        .handler     = http_default_handler,
+        .user        = const_cast<http_route_t *>(routes),
+    };
+
+    if (http_server_start(&config)) {
+        printf("[http] listening on *:%u\r\n", HTTP_PORT);
+    } else {
+        printf("[http] could not start\r\n");
+    }
+}
