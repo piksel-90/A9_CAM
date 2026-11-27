@@ -1,0 +1,41 @@
+name: PotatoCam TEST 3 ARM build
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'overlay/**'
+      - 'verify_crc.py'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout pinned upstream and apply overlay
+        run: |
+          git clone https://github.com/Apache02/bk7252-cam.git upstream
+          git -C upstream checkout --detach 4c1f2745f5a3c519c23df685c0c36972e8ec7e39
+          cp -a overlay/. upstream/
+          git -C upstream add src
+          git -C upstream -c user.name=PotatoCam -c user.email=ci@example.invalid commit -m "PotatoCam TEST 3"
+      - name: Build application using upstream release procedure
+        working-directory: upstream
+        run: BOARDS=A9_B_V1_3 ./release.sh
+      - name: Verify CRC blocks and collect application only
+        run: |
+          set -euo pipefail
+          version=$(git -C upstream describe --tags --always)
+          file="upstream/dist/$version/camera-A9_B_V1_3-${version}_crc.bin"
+          mkdir -p output
+          cp "$file" output/PotatoCam-A9-OV7691-TEST3_crc.bin
+          python3 verify_crc.py output/PotatoCam-A9-OV7691-TEST3_crc.bin | tee output/verification.txt
+          (cd output && sha256sum *_crc.bin > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PotatoCam-TEST3-A9_B_V1_3
+          path: output/
+          if-no-files-found: error
