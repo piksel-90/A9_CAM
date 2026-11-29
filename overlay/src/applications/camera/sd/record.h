@@ -12,4 +12,4 @@ void pc_record_status(pc_record_status_t *s);
 void pc_record_prepare(bool record);
 void pc_record_cancel();
 void pc_record_task_failed();
-void pc_record_run(bool record,const camera_config_t *cfg,const camera_stream_config_t *stream,bool mirror);
+void pc_record_run(bool record,const camera_config_t *cfg,const camera_stream_config_t *stream,bool rotate180);

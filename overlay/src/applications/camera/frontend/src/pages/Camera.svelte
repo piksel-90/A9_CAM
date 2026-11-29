@@ -1,6 +1,6 @@
 <script>
 import {onMount} from 'svelte';
-let playing=true,src='/stream',quality=2,adaptive=true,lowLatency=true,mirror=false,stats={},status='',busy=false,timer,retry,disposed=false;
+let playing=true,src='/stream',quality=2,adaptive=true,lowLatency=true,rotate180=false,stats={},status='',busy=false,timer,retry,disposed=false;
 const num=n=>Number(n||0);
 let sd={},sdMessage='',sdBusy=false,lastSent=-1,lastChange=Date.now(),polling=false;
 let health={},rawTemp='–',diagMessage='';
@@ -31,24 +31,24 @@ async function poll(){
         }
     }finally{polling=false;}
 }
-async function readStats(initial=false){try{const r=await timedGet('/camera-stats.json');if(!r.ok)throw Error('HTTP '+r.status);stats=await r.json();if(initial){quality=stats.quality;adaptive=!!stats.adaptive;lowLatency=!!stats.low_latency;mirror=!!stats.mirror;}}catch(e){status='Statystyki: '+e.message;}}
+async function readStats(initial=false){try{const r=await timedGet('/camera-stats.json');if(!r.ok)throw Error('HTTP '+r.status);stats=await r.json();if(initial){quality=stats.quality;adaptive=!!stats.adaptive;lowLatency=!!stats.low_latency;rotate180=!!stats.rotate180;}}catch(e){status='Statystyki: '+e.message;}}
 function start(){clearTimeout(retry);playing=true;lastChange=Date.now();src='/stream?t='+Date.now();}
 function stop(){clearTimeout(retry);playing=false;}
 function failed(){if([1,3,4].includes(sd.state)){stop();return;}if(playing&&!busy&&!disposed){clearTimeout(retry);retry=setTimeout(start,1500);}}
-async function apply(){busy=true;stop();try{const r=await fetch('/camera-tune',{method:'POST',body:[quality,+adaptive,+lowLatency,+mirror].join(' ')});if(!r.ok)throw Error('HTTP '+r.status);status='Zastosowano do kolejnego strumienia (RAM).';await new Promise(r=>setTimeout(r,700));}catch(e){status='Błąd: '+e.message;}finally{busy=false;if(!disposed)start();}}
+async function apply(){busy=true;stop();try{const r=await fetch('/camera-tune',{method:'POST',body:[quality,+adaptive,+lowLatency,+rotate180].join(' ')});if(!r.ok)throw Error('HTTP '+r.status);status='Zastosowano do kolejnego strumienia (RAM).';await new Promise(r=>setTimeout(r,700));}catch(e){status='Błąd: '+e.message;}finally{busy=false;if(!disposed)start();}}
 onMount(()=>{readStats(true);readSD();readHealth();timer=setInterval(poll,2000);return()=>{disposed=true;clearInterval(timer);clearTimeout(retry);};});
 </script>
 <div class="camera">
-<h2>PotatoCam · OV7691 · TEST 5</h2>
+<h2>PotatoCam · OV7691 · TEST 5 ROT180</h2>
 {#if playing}<img src={src} alt="Strumień kamery" width="640" height="480" on:error={failed}/>{/if}
 <div><button on:click={start} disabled={busy||playing||[1,3,4].includes(sd.state)}>Podgląd</button> <button on:click={stop} disabled={busy||!playing}>Zatrzymaj (VLC)</button></div>
 <fieldset><legend>Ustawienia obrazu i transmisji</legend>
 <label>Docelowy JPEG <select bind:value={quality}><option value={0}>8–16 KiB (szybkość)</option><option value={1}>12–24 KiB (balans)</option><option value={2}>16–30 KiB (jakość)</option></select></label>
 <label><input type="checkbox" bind:checked={adaptive}/> Adaptacyjna kompresja</label>
 <label><input type="checkbox" bind:checked={lowLatency}/> TCP_NODELAY</label>
-<label><input type="checkbox" bind:checked={mirror}/> Lustro</label>
+<label><input type="checkbox" bind:checked={rotate180}/> Obrót obrazu o 180° (montaż do góry nogami)</label>
 <button on:click={apply} disabled={busy}>Zastosuj i wznów</button>
-<small>VGA 640×480. Ustawienia RAM; restart przywraca domyślne. Jeden odbiorca obrazu.</small><p>{status}</p>
+<small>VGA 640×480. Ustawienia RAM; restart przywraca domyślne (obrót 0°). Jeden odbiorca obrazu.</small><p>{status}</p>
 </fieldset>
 <fieldset><legend>Statystyki sesji</legend>
 <p>{stats.active?'Aktywna':'Nieaktywna / ostatnia sesja'} · FPS {stats.ms?(num(stats.sent)*1000/stats.ms).toFixed(2):'–'} · kb/s {stats.ms?(num(stats.bytes)*8/stats.ms).toFixed(0):'–'}</p>

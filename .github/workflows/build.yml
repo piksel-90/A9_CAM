@@ -1,4 +1,4 @@
-name: PotatoCam TEST 5 UART SD ARM build
+name: PotatoCam TEST 5 ROT180 ARM build
 on:
   push:
     branches: [main]
@@ -30,7 +30,7 @@ jobs:
           python3 configure_fatfs.py "$dest/ffconf.h"
           git -C upstream add src
           git -C upstream add -f src/applications/camera/sd/fatfs
-          git -C upstream -c user.name=PotatoCam -c user.email=ci@example.invalid commit -m "PotatoCam TEST 5 UART SD"
+          git -C upstream -c user.name=PotatoCam -c user.email=ci@example.invalid commit -m "PotatoCam TEST 5 ROT180"
       - name: Build application using upstream release procedure
         working-directory: upstream
         run: BOARDS=A9_B_V1_3 ./release.sh
@@ -40,21 +40,21 @@ jobs:
           version=$(git -C upstream describe --tags --always)
           file="upstream/dist/$version/camera-A9_B_V1_3-${version}_crc.bin"
           mkdir -p output
-          cp "$file" output/PotatoCam-A9-OV7691-TEST5-UART-SD_crc.bin
-          python3 verify_crc.py output/PotatoCam-A9-OV7691-TEST5-UART-SD_crc.bin | tee output/verification.txt
+          cp "$file" output/PotatoCam-A9-OV7691-TEST5-ROT180_crc.bin
+          python3 verify_crc.py output/PotatoCam-A9-OV7691-TEST5-ROT180_crc.bin | tee output/verification.txt
           (cd output && sha256sum *_crc.bin > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: PotatoCam-TEST5-UART-SD-A9_B_V1_3
+          name: PotatoCam-TEST5-ROT180-A9_B_V1_3
           path: output/
           if-no-files-found: error
       - name: Publish verified firmware as a public prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: test5-uart-sd-${{ github.run_number }}-${{ github.run_attempt }}
+          RELEASE_TAG: test5-rot180-${{ github.run_number }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          gh release create "$RELEASE_TAG" output/PotatoCam-A9-OV7691-TEST5-UART-SD_crc.bin output/SHA256SUMS.txt output/verification.txt \
+          gh release create "$RELEASE_TAG" output/PotatoCam-A9-OV7691-TEST5-ROT180_crc.bin output/SHA256SUMS.txt output/verification.txt \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "PotatoCam TEST 5 UART SD ($RELEASE_TAG)" \
-            --notes "Experimental application-only firmware for BK7252 / A9_B_V1_3 / OV7691. CRC verified by CI. Hardware testing required. Flash at 0x11000; preserve bootloader. Experimental SDHC/FAT32 recording (exclusive with HTTP), read-only probe first. Use a spare empty card. Audio not implemented."
+            --title "PotatoCam TEST 5 ROT180 ($RELEASE_TAG)" \
+            --notes "Experimental application-only firmware for BK7252 / A9_B_V1_3 / OV7691. CRC verified by CI. Hardware testing required. Flash at 0x11000; preserve bootloader. Experimental SDHC/FAT32 recording (exclusive with HTTP), read-only probe first. Use a spare empty card. Sensor 180-degree rotation replaces mirror in HTTP and SD recording. Settings are RAM-only. Audio not implemented."

@@ -53,7 +53,7 @@ static void serve_app(__unused const http_request_t *request, http_response_t *r
 }
 
 #ifdef CAMERA_I2C
-struct Tuning { unsigned quality, adaptive, low_latency, mirror; };
+struct Tuning { unsigned quality, adaptive, low_latency, rotate180; };
 struct Metrics { uint32_t sent, bytes, elapsed, length, marker, buffer, stale, recoveries, send_ms, target, active, nodelay; };
 static Tuning g_tune{2,1,1,0};
 static Metrics g_metrics{};
@@ -65,7 +65,7 @@ static void publish(const Metrics &m) { taskENTER_CRITICAL(); g_metrics=m; taskE
 static bool start_video(Camera *c, const Tuning &t, unsigned q) {
     const camera_config_t config={.sensor="ov7691",.frame_buf=c->frame_buf,.frame_buf_size=sizeof(c->frame_buf),.frame_min_bytes=lower[q],.frame_max_bytes=upper[q]};
     int rc=camera_start(&config);
-    if(rc==0)rc=camera_sensor_write(0x0c,t.mirror?0x56:0x16);
+    if(rc==0)rc=camera_sensor_write(0x0c,t.rotate180?0xD6:0x16);
     if(rc==0){const camera_stream_config_t stream={.slots=c->slots,.slot_size=32*1024,.slot_count=3,.on_frame=nullptr};rc=camera_stream_start(&stream);}
     if(rc!=0){printf("[http] start failed: %s\r\n",camera_strerror(rc));camera_stop();return false;}
     return true;
@@ -129,7 +129,7 @@ static void serve_stream(__unused const http_request_t *req,http_response_t *res
 static void serve_camera_stats(__unused const http_request_t *req,http_response_t *r,__unused void *user){
     Metrics m;Tuning t;taskENTER_CRITICAL();m=g_metrics;t=g_tune;taskEXIT_CRITICAL();
     char b[512];
-    int n=snprintf(b,sizeof(b),"{\"sent\":%lu,\"bytes\":%lu,\"ms\":%lu,\"dma\":%lu,\"jpg\":%lu,\"buf\":%lu,\"stale\":%lu,\"resets\":%lu,\"send_ms\":%lu,\"target\":%lu,\"active\":%lu,\"nodelay\":%lu,\"quality\":%u,\"adaptive\":%u,\"low_latency\":%u,\"mirror\":%u}",(unsigned long)m.sent,(unsigned long)m.bytes,(unsigned long)m.elapsed,(unsigned long)m.length,(unsigned long)m.marker,(unsigned long)m.buffer,(unsigned long)m.stale,(unsigned long)m.recoveries,(unsigned long)m.send_ms,(unsigned long)m.target,(unsigned long)m.active,(unsigned long)m.nodelay,t.quality,t.adaptive,t.low_latency,t.mirror);
+    int n=snprintf(b,sizeof(b),"{\"sent\":%lu,\"bytes\":%lu,\"ms\":%lu,\"dma\":%lu,\"jpg\":%lu,\"buf\":%lu,\"stale\":%lu,\"resets\":%lu,\"send_ms\":%lu,\"target\":%lu,\"active\":%lu,\"nodelay\":%lu,\"quality\":%u,\"adaptive\":%u,\"low_latency\":%u,\"rotate180\":%u}",(unsigned long)m.sent,(unsigned long)m.bytes,(unsigned long)m.elapsed,(unsigned long)m.length,(unsigned long)m.marker,(unsigned long)m.buffer,(unsigned long)m.stale,(unsigned long)m.recoveries,(unsigned long)m.send_ms,(unsigned long)m.target,(unsigned long)m.active,(unsigned long)m.nodelay,t.quality,t.adaptive,t.low_latency,t.rotate180);
     if(n<=0 || n>=static_cast<int>(sizeof(b))){http_response_set_status(r,500);http_respond_string(r,"stats overflow");return;}
     http_response_set_content_type(r,"application/json");http_respond_binary(r,b,n);
 }
@@ -151,7 +151,7 @@ static void sd_worker(void *arg){
     const camera_config_t cfg={.sensor="ov7691",.frame_buf=c->frame_buf,.frame_buf_size=sizeof(c->frame_buf),
                                .frame_min_bytes=lower[q],.frame_max_bytes=upper[q]};
     const camera_stream_config_t stream={.slots=c->slots,.slot_size=32*1024,.slot_count=3,.on_frame=nullptr};
-    pc_record_run(sd_recording,&cfg,&stream,sd_tune.mirror!=0);
+    pc_record_run(sd_recording,&cfg,&stream,sd_tune.rotate180!=0);
     taskENTER_CRITICAL();sd_job=false;c->streaming=false;taskEXIT_CRITICAL();
     vTaskDelete(nullptr);
 }

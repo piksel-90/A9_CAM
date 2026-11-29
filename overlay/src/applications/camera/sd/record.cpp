@@ -116,7 +116,7 @@ static bool record_segment(pc_record_status_t &s){
     sd_info(s);publish(s);
     return ok;
 }
-void pc_record_run(bool record,const camera_config_t *cfg,const camera_stream_config_t *stream,bool mirror){
+void pc_record_run(bool record,const camera_config_t *cfg,const camera_stream_config_t *stream,bool rotate180){
     pc_record_status_t s{};pc_record_status(&s);
     bool camera=false,ok=false;
     uint32_t cid[4];
@@ -141,7 +141,7 @@ void pc_record_run(bool record,const camera_config_t *cfg,const camera_stream_co
     pc_sd_allow_write(true);
     {
         int rc=camera_start(cfg);
-        if(rc==0){camera=true;rc=camera_sensor_write(0x0c,mirror?0x56:0x16);}
+        if(rc==0){camera=true;rc=camera_sensor_write(0x0c,rotate180?0xD6:0x16);}
         if(rc==0)rc=camera_stream_start(stream);
         if(rc){s.camera_error=rc;goto finish;}
     }
