@@ -2,17 +2,37 @@
 import {onMount} from 'svelte';
 let playing=true,src='/stream',quality=2,adaptive=true,lowLatency=true,mirror=false,stats={},status='',busy=false,timer,retry,disposed=false;
 const num=n=>Number(n||0);
-async function readStats(initial=false){try{const r=await fetch('/camera-stats.json',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);stats=await r.json();if(initial){quality=stats.quality;adaptive=!!stats.adaptive;lowLatency=!!stats.low_latency;mirror=!!stats.mirror;}}catch(e){status='Statystyki: '+e.message;}}
-function start(){clearTimeout(retry);playing=true;src='/stream?t='+Date.now();}
+let sd={},sdMessage='',sdBusy=false,lastSent=-1,lastChange=Date.now(),polling=false;
+const sdStates=['Nieaktywna','Test odczytu','FAT32 gotowa','Uruchamianie','Nagrywanie','Zatrzymano','Błąd'];
+async function timedGet(url){const c=new AbortController();const id=setTimeout(()=>c.abort(),4500);try{return await fetch(url,{cache:'no-store',signal:c.signal});}finally{clearTimeout(id);}}
+async function readSD(){try{const r=await timedGet('/sd-status.json');if(r.ok)sd=await r.json();}catch(e){sdMessage=e.message;}}
+async function sdAction(action){
+    if(action==='start'&&!confirm('Eksperymentalny zapis. Użyj pustej karty testowej FAT32. Kontynuować?'))return;
+    sdBusy=true;
+    if(action!=='stop'){stop();await new Promise(r=>setTimeout(r,1200));}
+    try{const r=await fetch('/sd-'+action,{method:'POST'});sdMessage=await r.text();if(!r.ok)sdMessage='HTTP '+r.status+': '+sdMessage;await readSD();}
+    catch(e){sdMessage=e.message;}finally{sdBusy=false;}
+}
+async function poll(){
+    if(polling||disposed)return;polling=true;
+    try{await readStats();await readSD();
+        if(stats.sent!==lastSent){lastSent=stats.sent;lastChange=Date.now();}
+        if(playing&&!busy&&!sdBusy&&![1,3,4].includes(sd.state)&&Date.now()-lastChange>15000){
+            lastChange=Date.now();start();
+        }
+    }finally{polling=false;}
+}
+async function readStats(initial=false){try{const r=await timedGet('/camera-stats.json');if(!r.ok)throw Error('HTTP '+r.status);stats=await r.json();if(initial){quality=stats.quality;adaptive=!!stats.adaptive;lowLatency=!!stats.low_latency;mirror=!!stats.mirror;}}catch(e){status='Statystyki: '+e.message;}}
+function start(){clearTimeout(retry);playing=true;lastChange=Date.now();src='/stream?t='+Date.now();}
 function stop(){clearTimeout(retry);playing=false;}
-function failed(){if(playing&&!busy&&!disposed){clearTimeout(retry);retry=setTimeout(start,1500);}}
+function failed(){if([1,3,4].includes(sd.state)){stop();return;}if(playing&&!busy&&!disposed){clearTimeout(retry);retry=setTimeout(start,1500);}}
 async function apply(){busy=true;stop();try{const r=await fetch('/camera-tune',{method:'POST',body:[quality,+adaptive,+lowLatency,+mirror].join(' ')});if(!r.ok)throw Error('HTTP '+r.status);status='Zastosowano do kolejnego strumienia (RAM).';await new Promise(r=>setTimeout(r,700));}catch(e){status='Błąd: '+e.message;}finally{busy=false;if(!disposed)start();}}
-onMount(()=>{readStats(true);timer=setInterval(()=>readStats(),2000);return()=>{disposed=true;clearInterval(timer);clearTimeout(retry);};});
+onMount(()=>{readStats(true);readSD();timer=setInterval(poll,2000);return()=>{disposed=true;clearInterval(timer);clearTimeout(retry);};});
 </script>
 <div class="camera">
-<h2>PotatoCam · OV7691 · TEST 3</h2>
+<h2>PotatoCam · OV7691 · TEST 4 SD</h2>
 {#if playing}<img src={src} alt="Strumień kamery" width="640" height="480" on:error={failed}/>{/if}
-<div><button on:click={start} disabled={busy||playing}>Podgląd</button> <button on:click={stop} disabled={busy||!playing}>Zatrzymaj (VLC)</button></div>
+<div><button on:click={start} disabled={busy||playing||[1,3,4].includes(sd.state)}>Podgląd</button> <button on:click={stop} disabled={busy||!playing}>Zatrzymaj (VLC)</button></div>
 <fieldset><legend>Ustawienia obrazu i transmisji</legend>
 <label>Docelowy JPEG <select bind:value={quality}><option value={0}>8–16 KiB (szybkość)</option><option value={1}>12–24 KiB (balans)</option><option value={2}>16–30 KiB (jakość)</option></select></label>
 <label><input type="checkbox" bind:checked={adaptive}/> Adaptacyjna kompresja</label>
@@ -26,5 +46,14 @@ onMount(()=>{readStats(true);timer=setInterval(()=>readStats(),2000);return()=>{
 <p>Wysłane {num(stats.sent)} · Bufor {num(stats.buf)} · DMA {num(stats.dma)} · JPEG {num(stats.jpg)} · Starsze {num(stats.stale)}</p>
 <p>Restarty {num(stats.resets)} · Wysyłanie {stats.sent?(num(stats.send_ms)/stats.sent).toFixed(1):'–'} ms/kl. · Cel JPEG {num(stats.target)/1024} KiB · TCP_NODELAY {stats.nodelay?'OK':'nieaktywny'}</p>
 <small>URL VLC: {typeof location!=='undefined'?location.origin+'/stream':'/stream'}</small>
+</fieldset>
+<fieldset><legend>microSD — eksperymentalne nagrywanie</legend>
+<p>{sdStates[sd.state]||'Brak danych'} · {sd.sectors?(sd.sectors*512/1e9).toFixed(2)+' GB':'–'} · pliki {num(sd.files)} · klatki {num(sd.frames)}</p>
+<p>{sd.file||'–'} · FATFS {num(sd.fs_error)} · HOST {num(sd.host_error)} · CMD {num(sd.cmd)} · IRQ 0x{num(sd.irq).toString(16)} · Kamera {num(sd.camera_error)}</p>
+<button on:click={()=>sdAction('probe')} disabled={sdBusy||[1,3,4].includes(sd.state)}>Test karty (tylko odczyt)</button>
+<button on:click={()=>sdAction('start')} disabled={sdBusy||!sd.verified||[1,3,4].includes(sd.state)}>Nagraj AVI</button>
+<button on:click={()=>sdAction('stop')} disabled={sdBusy||![3,4].includes(sd.state)}>Zatrzymaj zapis</button>
+<p>{sdMessage}</p>
+<small>Pusta karta SDHC FAT32 (8–32 GB). Brak formatowania i nadpisywania. Pliki około 30 s, do 5 kl./s, bez dźwięku. Podgląd i VLC muszą być zatrzymane. Przed wyjęciem karty zakończ zapis i poczekaj na stan Zatrzymano.</small>
 </fieldset></div>
 <style>.camera{display:flex;flex-direction:column;align-items:center;gap:.65rem;}img{max-width:100%;height:auto;}fieldset{width:min(95%,640px);box-sizing:border-box;}label,small{display:block;margin:.55rem 0;}button,select{padding:.4rem;}</style>

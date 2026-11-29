@@ -1,10 +1,11 @@
-name: PotatoCam TEST 3 ARM build
+name: PotatoCam TEST 4 SD ARM build
 on:
   push:
     branches: [main]
     paths:
       - 'overlay/**'
       - 'verify_crc.py'
+      - 'configure_fatfs.py'
       - '.github/workflows/build.yml'
   workflow_dispatch:
 permissions:
@@ -20,8 +21,16 @@ jobs:
           git clone https://github.com/Apache02/bk7252-cam.git upstream
           git -C upstream checkout --detach 4c1f2745f5a3c519c23df685c0c36972e8ec7e39
           cp -a overlay/. upstream/
+          git clone --no-checkout https://github.com/abbrev/fatfs.git fatfs-src
+          git -C fatfs-src checkout --detach ab992fcf2926b8a1ee3f0a8f9cefb6584174100d
+          dest=upstream/src/applications/camera/sd/fatfs
+          mkdir -p "$dest"
+          cp fatfs-src/source/{ff.c,ff.h,ffconf.h,diskio.h} "$dest/"
+          cp fatfs-src/LICENSE.txt "$dest/"
+          python3 configure_fatfs.py "$dest/ffconf.h"
           git -C upstream add src
-          git -C upstream -c user.name=PotatoCam -c user.email=ci@example.invalid commit -m "PotatoCam TEST 3"
+          git -C upstream add -f src/applications/camera/sd/fatfs
+          git -C upstream -c user.name=PotatoCam -c user.email=ci@example.invalid commit -m "PotatoCam TEST 4 SD"
       - name: Build application using upstream release procedure
         working-directory: upstream
         run: BOARDS=A9_B_V1_3 ./release.sh
@@ -31,21 +40,21 @@ jobs:
           version=$(git -C upstream describe --tags --always)
           file="upstream/dist/$version/camera-A9_B_V1_3-${version}_crc.bin"
           mkdir -p output
-          cp "$file" output/PotatoCam-A9-OV7691-TEST3_crc.bin
-          python3 verify_crc.py output/PotatoCam-A9-OV7691-TEST3_crc.bin | tee output/verification.txt
+          cp "$file" output/PotatoCam-A9-OV7691-TEST4-SD_crc.bin
+          python3 verify_crc.py output/PotatoCam-A9-OV7691-TEST4-SD_crc.bin | tee output/verification.txt
           (cd output && sha256sum *_crc.bin > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: PotatoCam-TEST3-A9_B_V1_3
+          name: PotatoCam-TEST4-SD-A9_B_V1_3
           path: output/
           if-no-files-found: error
       - name: Publish verified firmware as a public prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: test3-${{ github.run_number }}-${{ github.run_attempt }}
+          RELEASE_TAG: test4-sd-${{ github.run_number }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          gh release create "$RELEASE_TAG" output/PotatoCam-A9-OV7691-TEST3_crc.bin output/SHA256SUMS.txt output/verification.txt \
+          gh release create "$RELEASE_TAG" output/PotatoCam-A9-OV7691-TEST4-SD_crc.bin output/SHA256SUMS.txt output/verification.txt \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "PotatoCam TEST 3 ($RELEASE_TAG)" \
-            --notes "Experimental application-only firmware for BK7252 / A9_B_V1_3 / OV7691. CRC verified by CI. Hardware testing required. Flash at 0x11000; preserve bootloader. Audio and SD not implemented."
+            --title "PotatoCam TEST 4 SD ($RELEASE_TAG)" \
+            --notes "Experimental application-only firmware for BK7252 / A9_B_V1_3 / OV7691. CRC verified by CI. Hardware testing required. Flash at 0x11000; preserve bootloader. Experimental SDHC/FAT32 recording (exclusive with HTTP), read-only probe first. Use a spare empty card. Audio not implemented."

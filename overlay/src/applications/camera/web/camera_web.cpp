@@ -11,6 +11,7 @@
 
 #include "board.h"
 #include "device/camera.h"
+#include "record.h"
 
 #include "app/config.h"
 #include "app/config_json.h"
@@ -71,13 +72,18 @@ static void serve_stream(__unused const http_request_t *req,http_response_t *res
         m.active=1;if(t.low_latency)m.nodelay=http_response_low_latency(response)?1u:0u;
         http_response_set_content_type(response,"multipart/x-mixed-replace; boundary=frame");
         http_response_omit_content_length(response);
-        TickType_t begin=xTaskGetTickCount(),last=begin,sample=begin,last_publish=begin;
+        TickType_t begin=xTaskGetTickCount(),last=begin,sample=begin,last_publish=begin,last_log=begin;
         uint32_t previous_buf=0,previous_sent=0,previous_send_ms=0,good_windows=0;
-        bool retried=false,running=true;Metrics total{};
+        bool retried=false,running=true;Metrics total{};const char *reason="unknown";
         for(;;){
             TickType_t now=xTaskGetTickCount();camera_diag_t d{};camera_stream_diag(&d);
             m.length=total.length+d.length;m.marker=total.marker+d.marker;m.buffer=total.buffer+d.buffer;m.elapsed=pdTICKS_TO_MS(now-begin);
             if(now-last_publish>=pdMS_TO_TICKS(500)){publish(m);last_publish=now;}
+            if(now-last_log>=pdMS_TO_TICKS(60000)){
+                printf("[T4] live ms=%lu frames=%lu dma=%lu buf=%lu jpg=%lu resets=%lu\r\n",
+                    (unsigned long)m.elapsed,(unsigned long)m.sent,(unsigned long)m.length,(unsigned long)m.buffer,(unsigned long)m.marker,(unsigned long)m.recoveries);
+                last_log=now;
+            }
             if(t.adaptive && now-sample>=pdMS_TO_TICKS(2000)){
                 uint32_t drops=m.buffer-previous_buf,sent=m.sent-previous_sent,duration=m.send_ms-previous_send_ms;
                 if(drops>sent || (sent && duration/sent>100)){if(q>0)--q;good_windows=0;}
@@ -89,12 +95,12 @@ static void serve_stream(__unused const http_request_t *req,http_response_t *res
             camera_frame_t f;
             if(camera_stream_get(&f)!=0){
                 if(now-last>=pdMS_TO_TICKS(FRAME_IDLE_MS)){
-                    if(retried)break;
+                    if(retried){reason="no frames after recovery";break;}
                     retried=true;++m.recoveries;camera_stream_stop();camera_stream_diag(&d);add_diag(total,d);camera_stop();running=false;
                     printf("[http] no frames; reset\r\n");
-                    if(!start_video(c,t,q))break;
+                    if(!start_video(c,t,q)){reason="recovery failed";break;}
                     running=true;last=xTaskGetTickCount();
-                }else vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+                }else vTaskDelay(1);
                 continue;
             }
             camera_frame_t newer;while(camera_stream_get(&newer)==0){camera_stream_release(&f);f=newer;++m.stale;}
@@ -104,11 +110,11 @@ static void serve_stream(__unused const http_request_t *req,http_response_t *res
             bool ok=n>0 && n<static_cast<int>(sizeof(part)) && http_respond_binary(response,part,n) && http_respond_binary(response,f.data,f.size);
             http_response_set_more(response,false);ok=ok && http_respond_string(response,"\r\n");
             m.send_ms+=pdTICKS_TO_MS(xTaskGetTickCount()-send_start);
-            if(ok){++m.sent;m.bytes+=f.size;retried=false;}camera_stream_release(&f);if(!ok)break;
+            if(ok){++m.sent;m.bytes+=f.size;retried=false;}camera_stream_release(&f);if(!ok){reason="HTTP send failed or client closed";break;}
         }
         if(running){camera_stream_stop();camera_diag_t d{};camera_stream_diag(&d);add_diag(total,d);camera_stop();}
         m.length=total.length;m.marker=total.marker;m.buffer=total.buffer;m.elapsed=pdTICKS_TO_MS(xTaskGetTickCount()-begin);m.active=0;
-        printf("[T3] sent=%lu dma=%lu buf=%lu jpg=%lu stale=%lu resets=%lu\r\n",(unsigned long)m.sent,(unsigned long)m.length,(unsigned long)m.buffer,(unsigned long)m.marker,(unsigned long)m.stale,(unsigned long)m.recoveries);
+        printf("[T4] close: %s; sent=%lu dma=%lu buf=%lu jpg=%lu stale=%lu resets=%lu\r\n",reason,(unsigned long)m.sent,(unsigned long)m.length,(unsigned long)m.buffer,(unsigned long)m.marker,(unsigned long)m.stale,(unsigned long)m.recoveries);
     }else{http_response_set_status(response,503);http_respond_string(response,"camera start failed");}
     publish(m);taskENTER_CRITICAL();c->streaming=false;taskEXIT_CRITICAL();
 }
@@ -128,6 +134,51 @@ static void serve_camera_tune(const http_request_t *req,http_response_t *r,__unu
     Tuning t{unsigned(b[0]-'0'),unsigned(b[2]-'0'),unsigned(b[4]-'0'),unsigned(b[6]-'0')};
     taskENTER_CRITICAL();g_tune=t;taskEXIT_CRITICAL();http_response_set_content_type(r,"text/plain");http_respond_string(r,"applied to next stream; RAM only");
 }
+
+static bool sd_job=false,sd_recording=false;
+static Tuning sd_tune{};
+static void sd_worker(void *arg){
+    auto *c=static_cast<Camera *>(arg);
+    const unsigned q=sd_tune.quality>1?1:sd_tune.quality;
+    const camera_config_t cfg={.sensor="ov7691",.frame_buf=c->frame_buf,.frame_buf_size=sizeof(c->frame_buf),
+                               .frame_min_bytes=lower[q],.frame_max_bytes=upper[q]};
+    const camera_stream_config_t stream={.slots=c->slots,.slot_size=32*1024,.slot_count=3,.on_frame=nullptr};
+    pc_record_run(sd_recording,&cfg,&stream,sd_tune.mirror!=0);
+    taskENTER_CRITICAL();sd_job=false;c->streaming=false;taskEXIT_CRITICAL();
+    vTaskDelete(nullptr);
+}
+static void serve_sd_status(__unused const http_request_t *req,http_response_t *r,__unused void *user){
+    pc_record_status_t s;pc_record_status(&s);
+    char b[384];
+    int n=snprintf(b,sizeof(b),"{\"state\":%u,\"verified\":%u,\"sectors\":%lu,\"files\":%lu,\"frames\":%lu,\"bytes\":%lu,\"file\":\"%s\",\"fs_error\":%d,\"host_error\":%d,\"cmd\":%u,\"irq\":%lu,\"camera_error\":%d}",
+        s.state,s.verified,(unsigned long)s.sectors,(unsigned long)s.files,(unsigned long)s.frames,(unsigned long)s.bytes,s.file,
+        s.fs_error,s.host_error,s.cmd,(unsigned long)s.irq,s.camera_error);
+    if(n<=0||n>=static_cast<int>(sizeof(b))){http_response_set_status(r,500);http_respond_string(r,"stats overflow");return;}
+    http_response_set_content_type(r,"application/json");http_respond_binary(r,b,n);
+}
+static void sd_command(http_response_t *r,Camera *c,bool recording){
+    pc_record_status_t s;pc_record_status(&s);
+    if(recording&&!s.verified){http_response_set_status(r,400);http_respond_string(r,"read-only SD probe required first");return;}
+    taskENTER_CRITICAL();
+    bool busy=c->streaming;
+    if(!busy){c->streaming=true;sd_job=true;sd_recording=recording;sd_tune=g_tune;}
+    taskEXIT_CRITICAL();
+    if(busy){http_response_set_status(r,503);http_respond_string(r,"stop HTTP/VLC stream first");return;}
+    pc_record_prepare(recording);
+    if(xTaskCreate(sd_worker,"sd_record",1024,c,tskIDLE_PRIORITY+2,nullptr)!=pdPASS){
+        taskENTER_CRITICAL();sd_job=false;c->streaming=false;taskEXIT_CRITICAL();
+        pc_record_task_failed();
+        http_response_set_status(r,500);http_respond_string(r,"SD worker allocation failed");return;
+    }
+    http_respond_string(r,recording?"recording requested":"read-only probe requested");
+}
+static void serve_sd_probe(__unused const http_request_t *req,http_response_t *r,void *user){sd_command(r,static_cast<Camera *>(user),false);}
+static void serve_sd_start(__unused const http_request_t *req,http_response_t *r,void *user){sd_command(r,static_cast<Camera *>(user),true);}
+static void serve_sd_stop(__unused const http_request_t *req,http_response_t *r,__unused void *user){
+    taskENTER_CRITICAL();if(sd_job&&sd_recording)pc_record_cancel();taskEXIT_CRITICAL();
+    http_respond_string(r,"stop requested; wait for final file");
+}
+
 #endif // CAMERA_I2C
 
 // The config as JSON, with room for every field written at its longest.
@@ -428,6 +479,10 @@ void camera_web_start() {
         {"GET", "/stream", serve_stream, &g_camera},
         {"GET", "/camera-stats.json", serve_camera_stats, nullptr},
         {"POST", "/camera-tune", serve_camera_tune, nullptr},
+        {"GET", "/sd-status.json", serve_sd_status, nullptr},
+        {"POST", "/sd-probe", serve_sd_probe, &g_camera},
+        {"POST", "/sd-start", serve_sd_start, &g_camera},
+        {"POST", "/sd-stop", serve_sd_stop, nullptr},
 #endif
         {nullptr, nullptr, nullptr, nullptr},
     };
