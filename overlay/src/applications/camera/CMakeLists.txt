@@ -40,6 +40,7 @@ add_custom_command(
 
 target_sources(camera PRIVATE ${APP_C} sd/sd_host.c sd/record.cpp sd/fatfs/ff.c)
 target_include_directories(camera PRIVATE ${CMAKE_CURRENT_LIST_DIR}/sd ${CMAKE_CURRENT_LIST_DIR}/sd/fatfs)
+target_compile_definitions(camera PRIVATE POTATOCAM_DIAG=1)
 set_source_files_properties(sd/fatfs/ff.c PROPERTIES COMPILE_OPTIONS "-Wno-error")
 target_link_libraries(camera PRIVATE hardware_icu)
 

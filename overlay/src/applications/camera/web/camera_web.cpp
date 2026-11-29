@@ -12,6 +12,14 @@
 #include "board.h"
 #include "device/camera.h"
 #include "record.h"
+#include "platform/stdio.h"
+#include "hardware/sctrl.h"
+#include "soc/gpio.h"
+#include "soc/uart.h"
+#include "soc/icu.h"
+#include "soc/sctrl.h"
+#include "soc/saradc.h"
+extern "C" uint32_t pc_dpll_unlocks(void);
 
 #include "app/config.h"
 #include "app/config_json.h"
@@ -177,6 +185,64 @@ static void serve_sd_start(__unused const http_request_t *req,http_response_t *r
 static void serve_sd_stop(__unused const http_request_t *req,http_response_t *r,__unused void *user){
     taskENTER_CRITICAL();if(sd_job&&sd_recording)pc_record_cancel();taskEXIT_CRITICAL();
     http_respond_string(r,"stop requested; wait for final file");
+}
+
+
+static void serve_health(__unused const http_request_t *req,http_response_t *r,__unused void *user){
+    char b[384];
+    int n=snprintf(b,sizeof(b),"{\"uptime_ticks\":%lu,\"cpu_hz\":%lu,\"heap\":%lu,\"uart_fail\":%lu,\"uart_drop\":%lu,\"uart_resets\":%lu,\"uart_cfg\":%lu,\"uart_fifo\":%lu,\"dpll_unlocks\":%lu,\"dpll_irq_enabled\":%u}",
+        (unsigned long)xTaskGetTickCount(),(unsigned long)sctrl_get_cpu_freq_hz(),(unsigned long)xPortGetFreeHeapSize(),
+        (unsigned long)pc_uart_failures(),(unsigned long)pc_uart_dropped(),(unsigned long)pc_uart_resets(),
+        (unsigned long)hw_uart2->config.v,(unsigned long)hw_uart2->fifo_status.v,
+        (unsigned long)pc_dpll_unlocks(),(unsigned)hw_gpio->extra_int_cfg.dpll_unlock_int_en);
+    if(n<=0||n>=static_cast<int>(sizeof(b))){http_response_set_status(r,500);http_respond_string(r,"health overflow");return;}
+    http_response_set_content_type(r,"application/json");http_respond_binary(r,b,n);
+}
+static void serve_log(__unused const http_request_t *req,http_response_t *r,__unused void *user){
+    char *b=static_cast<char *>(pvPortMalloc(2048));
+    if(!b){http_response_set_status(r,503);http_respond_string(r,"no memory");return;}
+    size_t n=pc_log_snapshot(b,2048);
+    http_response_set_content_type(r,"text/plain");http_respond_binary(r,b,n);vPortFree(b);
+}
+static void serve_uart_reset(__unused const http_request_t *req,http_response_t *r,__unused void *user){
+    pc_uart_recover();http_respond_string(r,"UART2 reinitialized at 115200");
+}
+// Experimental temperature read, explicitly requested, only if ADC clock is gated.
+// No ADC interrupt or calibration changes, no periodic probing of the RF driver.
+static void serve_temp(__unused const http_request_t *req,http_response_t *r,__unused void *user){
+    uint32_t sum=0,count=0;
+    taskENTER_CRITICAL();
+    if(!hw_icu->peri_clk_pwd.saradc){
+        taskEXIT_CRITICAL();http_response_set_status(r,409);http_respond_string(r,"SARADC already powered; probe refused");return;
+    }
+    unsigned old_clk=hw_icu->peri_clk_mux.saradc;
+    uint32_t old_blocks=hw_sctrl->block_enable.v;
+    hw_sctrl->block_enable.v=(old_blocks&0xfffffu)|(0xa5cu<<20)|(1u<<12)|(1u<<13);
+    hw_icu->peri_clk_mux.saradc=1;hw_icu->peri_clk_pwd.saradc=0;
+    uint32_t old_cfg=hw_saradc->config.v&0x1fffffffu;
+    uint32_t old_sat=hw_saradc->saturation_cfg.v&7u;
+    hw_saradc->config.v=0x100u;
+    for(unsigned j=0;j<64&&!hw_saradc->config.fifo_empty;j++)(void)hw_saradc->data;
+    hw_saradc->saturation_cfg.v=7;
+    hw_saradc->config.v=3u|4u|(8u<<3)|0x100u|(0x10u<<9)|(0x20u<<16);
+    taskEXIT_CRITICAL();
+    TickType_t start=xTaskGetTickCount();
+    while(count<5 && xTaskGetTickCount()-start<pdMS_TO_TICKS(50)+1){
+        if(!hw_saradc->config.fifo_empty){
+            uint32_t v=hw_saradc->dat_after_sta&0xffffu;
+            (void)hw_saradc->data;sum+=v;count++;
+        }else vTaskDelay(1);
+    }
+    taskENTER_CRITICAL();
+    hw_saradc->config.v=0x100u;
+    for(unsigned j=0;j<64&&!hw_saradc->config.fifo_empty;j++)(void)hw_saradc->data;
+    hw_saradc->saturation_cfg.v=old_sat;hw_saradc->config.v=old_cfg|0x100u;
+    hw_icu->peri_clk_pwd.saradc=1;hw_icu->peri_clk_mux.saradc=old_clk;
+    hw_sctrl->block_enable.v=(hw_sctrl->block_enable.v&0xfcfffu)|(old_blocks&0x3000u)|(0xa5cu<<20);
+    taskEXIT_CRITICAL();
+    if(count!=5){http_response_set_status(r,503);http_respond_string(r,"temperature ADC timeout");return;}
+    char b[96];int n=snprintf(b,sizeof(b),"{\"raw\":%lu,\"samples\":%lu,\"calibrated\":false}",(unsigned long)(sum/count),(unsigned long)count);
+    http_response_set_content_type(r,"application/json");http_respond_binary(r,b,n);
 }
 
 #endif // CAMERA_I2C
@@ -483,6 +549,10 @@ void camera_web_start() {
         {"POST", "/sd-probe", serve_sd_probe, &g_camera},
         {"POST", "/sd-start", serve_sd_start, &g_camera},
         {"POST", "/sd-stop", serve_sd_stop, nullptr},
+        {"GET", "/health.json", serve_health, nullptr},
+        {"GET", "/log.txt", serve_log, nullptr},
+        {"POST", "/uart-reset", serve_uart_reset, nullptr},
+        {"POST", "/temp-sample", serve_temp, nullptr},
 #endif
         {nullptr, nullptr, nullptr, nullptr},
     };

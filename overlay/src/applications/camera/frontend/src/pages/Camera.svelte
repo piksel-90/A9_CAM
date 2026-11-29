@@ -3,6 +3,7 @@ import {onMount} from 'svelte';
 let playing=true,src='/stream',quality=2,adaptive=true,lowLatency=true,mirror=false,stats={},status='',busy=false,timer,retry,disposed=false;
 const num=n=>Number(n||0);
 let sd={},sdMessage='',sdBusy=false,lastSent=-1,lastChange=Date.now(),polling=false;
+let health={},rawTemp='–',diagMessage='';
 const sdStates=['Nieaktywna','Test odczytu','FAT32 gotowa','Uruchamianie','Nagrywanie','Zatrzymano','Błąd'];
 async function timedGet(url){const c=new AbortController();const id=setTimeout(()=>c.abort(),4500);try{return await fetch(url,{cache:'no-store',signal:c.signal});}finally{clearTimeout(id);}}
 async function readSD(){try{const r=await timedGet('/sd-status.json');if(r.ok)sd=await r.json();}catch(e){sdMessage=e.message;}}
@@ -13,9 +14,17 @@ async function sdAction(action){
     try{const r=await fetch('/sd-'+action,{method:'POST'});sdMessage=await r.text();if(!r.ok)sdMessage='HTTP '+r.status+': '+sdMessage;await readSD();}
     catch(e){sdMessage=e.message;}finally{sdBusy=false;}
 }
+async function readHealth(){try{const r=await timedGet('/health.json');if(r.ok)health=await r.json();}catch(e){diagMessage=e.message;}}
+async function diagAction(action){
+    try{const r=await fetch('/'+action,{method:'POST'});if(!r.ok)throw Error(await r.text());
+        if(action==='temp-sample'){const j=await r.json();rawTemp=j.raw;diagMessage='Surowy ADC, bez kalibracji °C';}
+        else diagMessage=await r.text();
+        await readHealth();
+    }catch(e){diagMessage=e.message;}
+}
 async function poll(){
     if(polling||disposed)return;polling=true;
-    try{await readStats();await readSD();
+    try{await readStats();await readSD();await readHealth();
         if(stats.sent!==lastSent){lastSent=stats.sent;lastChange=Date.now();}
         if(playing&&!busy&&!sdBusy&&![1,3,4].includes(sd.state)&&Date.now()-lastChange>15000){
             lastChange=Date.now();start();
@@ -27,10 +36,10 @@ function start(){clearTimeout(retry);playing=true;lastChange=Date.now();src='/st
 function stop(){clearTimeout(retry);playing=false;}
 function failed(){if([1,3,4].includes(sd.state)){stop();return;}if(playing&&!busy&&!disposed){clearTimeout(retry);retry=setTimeout(start,1500);}}
 async function apply(){busy=true;stop();try{const r=await fetch('/camera-tune',{method:'POST',body:[quality,+adaptive,+lowLatency,+mirror].join(' ')});if(!r.ok)throw Error('HTTP '+r.status);status='Zastosowano do kolejnego strumienia (RAM).';await new Promise(r=>setTimeout(r,700));}catch(e){status='Błąd: '+e.message;}finally{busy=false;if(!disposed)start();}}
-onMount(()=>{readStats(true);readSD();timer=setInterval(poll,2000);return()=>{disposed=true;clearInterval(timer);clearTimeout(retry);};});
+onMount(()=>{readStats(true);readSD();readHealth();timer=setInterval(poll,2000);return()=>{disposed=true;clearInterval(timer);clearTimeout(retry);};});
 </script>
 <div class="camera">
-<h2>PotatoCam · OV7691 · TEST 4 SD</h2>
+<h2>PotatoCam · OV7691 · TEST 5</h2>
 {#if playing}<img src={src} alt="Strumień kamery" width="640" height="480" on:error={failed}/>{/if}
 <div><button on:click={start} disabled={busy||playing||[1,3,4].includes(sd.state)}>Podgląd</button> <button on:click={stop} disabled={busy||!playing}>Zatrzymaj (VLC)</button></div>
 <fieldset><legend>Ustawienia obrazu i transmisji</legend>
@@ -55,5 +64,13 @@ onMount(()=>{readStats(true);readSD();timer=setInterval(poll,2000);return()=>{di
 <button on:click={()=>sdAction('stop')} disabled={sdBusy||![3,4].includes(sd.state)}>Zatrzymaj zapis</button>
 <p>{sdMessage}</p>
 <small>Pusta karta SDHC FAT32 (8–32 GB). Brak formatowania i nadpisywania. Pliki około 30 s, do 5 kl./s, bez dźwięku. Podgląd i VLC muszą być zatrzymane. Przed wyjęciem karty zakończ zapis i poczekaj na stan Zatrzymano.</small>
+</fieldset>
+<fieldset><legend>Diagnostyka UART / temperatura</legend>
+<p>CPU {num(health.cpu_hz)/1e6} MHz · RAM {num(health.heap)} B · UART błędy {num(health.uart_fail)} · utracone bajty {num(health.uart_drop)} · restarty {num(health.uart_resets)}</p>
+<p>DPLL unlock {num(health.dpll_unlocks)} · IRQ {health.dpll_irq_enabled?'włączone':'wyłączone'} · ADC temperatury {rawTemp}</p>
+<a href="/log.txt" target="_blank" rel="noreferrer">Log RAM (ostatnie 2 KiB)</a>
+<button on:click={()=>diagAction('uart-reset')}>Restart UART</button>
+<button on:click={()=>diagAction('temp-sample')}>Odczytaj ADC temperatury</button>
+<p>{diagMessage}</p><small>ADC eksperymentalny, bez przeliczenia na °C. Nie używaj obu konsol równocześnie.</small>
 </fieldset></div>
 <style>.camera{display:flex;flex-direction:column;align-items:center;gap:.65rem;}img{max-width:100%;height:auto;}fieldset{width:min(95%,640px);box-sizing:border-box;}label,small{display:block;margin:.55rem 0;}button,select{padding:.4rem;}</style>

@@ -1,0 +1,4 @@
+# TEST 5 — UART, diagnostyka, SD
+Bazą jest TEST 4. Bez zmian zegara CPU i konfiguracji OV7691. UART2 115200: synchroniczny ograniczony czasowo TX (bez kolejki IRQ), licznik błędów/odrzuconych bajtów, automatyczna próba resetu co 10 s gdy licznik błędów się zmieni, ręczny reset przez WWW. Telnet priorytetowy, UART dostępny gdy Telnet nie wysyła danych; jedna wspólna powłoka, nie pisać z obu naraz.
+GET /health.json, GET /log.txt, POST /uart-reset, POST /temp-sample. Log w RAM 2 KiB, nie przeżywa restartu i może zawierać dane sieci; nie wystawiać HTTP/Telnet poza zaufaną LAN. Licznik DPLL tylko gdy istniejące IRQ jest włączone (nie włączamy go na siłę).
+ADC kanał 8, eksperymentalny odczyt 5 próbek na żądanie przy wyłączonym zegarze SARADC, timeout i przywrócenie rejestrów. Bez kalibracji °C, bez automatycznej zmiany zegara i bez kompensacji RF. TEST 4 SD nadal eksperymentalny; używać pustej karty. Kod nieprzetestowany sprzętowo.
