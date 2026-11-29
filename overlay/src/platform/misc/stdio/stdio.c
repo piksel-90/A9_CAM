@@ -104,7 +104,7 @@ static const platform_stdio_tap_t *s_tap;
 #ifdef POTATOCAM_DIAG
 #define PC_LOG_SIZE 2048u
 static char pc_log[PC_LOG_SIZE];
-static uint32_t pc_log_pos,pc_log_used,pc_tx_fail,pc_tx_drop,pc_uart_resets;
+static uint32_t pc_log_pos,pc_log_used,pc_tx_fail,pc_tx_drop,pc_uart_reset_count;
 static void pc_save_log(const char *p,size_t n){
     // Small lock windows, no printf or network calls in the critical section.
     while(n){
@@ -130,12 +130,12 @@ size_t pc_log_snapshot(char *dst,size_t cap){
 }
 uint32_t pc_uart_failures(void){return pc_tx_fail;}
 uint32_t pc_uart_dropped(void){return pc_tx_drop;}
-uint32_t pc_uart_resets(void){return pc_uart_resets;}
+uint32_t pc_uart_resets(void){return pc_uart_reset_count;}
 void pc_uart_recover(void){
     GLOBAL_INT_DECLARATION();
     GLOBAL_INT_DISABLE();
     UART_INIT(); // Camera build does not attach an interrupt TX queue.
-    pc_uart_resets++;
+    pc_uart_reset_count++;
     GLOBAL_INT_RESTORE();
 }
 #endif
