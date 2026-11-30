@@ -14,3 +14,5 @@ struct CameraPowerState { unsigned mode, draining, seconds_left; };
 bool camera_power_request(unsigned mode,uint32_t seconds);
 CameraPowerState camera_power_status();
 void camera_power_poll();
+
+bool camera_sd_busy();

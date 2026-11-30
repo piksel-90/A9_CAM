@@ -65,6 +65,7 @@ static uint32_t g_sleep_seconds=0;
 static TickType_t g_sleep_start=0;
 static bool g_sleep_armed=false;
 static bool sd_job=false,sd_recording=false;
+bool camera_sd_busy(){taskENTER_CRITICAL();bool busy=sd_job;taskEXIT_CRITICAL();return busy;}
 
 // All ownership and power transitions share the camera lock (FreeRTOS critical section).
 // The stream / recorder alone releases its DMA, sensor and file handles.
@@ -238,13 +239,19 @@ static void serve_sd_stop(__unused const http_request_t *req,http_response_t *r,
 }
 
 
+extern uint32_t pc_boot_charge,pc_boot_retention,pc_boot_clock,pc_boot_wdt;
+extern volatile uint32_t pc_boot_stage,pc_watchdog_stale;
+extern volatile TickType_t pc_main_heartbeat;
 static void serve_health(__unused const http_request_t *req,http_response_t *r,__unused void *user){
-    char b[384];
-    int n=snprintf(b,sizeof(b),"{\"uptime_ticks\":%lu,\"cpu_hz\":%lu,\"heap\":%lu,\"uart_fail\":%lu,\"uart_drop\":%lu,\"uart_resets\":%lu,\"uart_cfg\":%lu,\"uart_fifo\":%lu,\"dpll_unlocks\":%lu,\"dpll_irq_enabled\":%u}",
+    char b[640];
+    int n=snprintf(b,sizeof(b),"{\"uptime_ticks\":%lu,\"cpu_hz\":%lu,\"heap\":%lu,\"uart_fail\":%lu,\"uart_drop\":%lu,\"uart_resets\":%lu,\"uart_cfg\":%lu,\"uart_fifo\":%lu,\"dpll_unlocks\":%lu,\"dpll_irq_enabled\":%u,\"boot_stage\":%lu,\"boot_charge\":%lu,\"boot_retention\":%lu,\"boot_clock\":%lu,\"boot_wdt\":%lu,\"main_age_ms\":%lu,\"watchdog_stale\":%lu}",
         (unsigned long)xTaskGetTickCount(),(unsigned long)sctrl_get_cpu_freq_hz(),(unsigned long)xPortGetFreeHeapSize(),
         (unsigned long)pc_uart_failures(),(unsigned long)pc_uart_dropped(),(unsigned long)pc_uart_resets(),
         (unsigned long)hw_uart2->config.v,(unsigned long)hw_uart2->fifo_status.v,
-        (unsigned long)pc_dpll_unlocks(),(unsigned)hw_gpio->extra_int_cfg.dpll_unlock_int_en);
+        (unsigned long)pc_dpll_unlocks(),(unsigned)hw_gpio->extra_int_cfg.dpll_unlock_int_en,
+        (unsigned long)pc_boot_stage,(unsigned long)pc_boot_charge,(unsigned long)pc_boot_retention,
+        (unsigned long)pc_boot_clock,(unsigned long)pc_boot_wdt,
+        (unsigned long)pdTICKS_TO_MS(xTaskGetTickCount()-pc_main_heartbeat),(unsigned long)pc_watchdog_stale);
     if(n<=0||n>=static_cast<int>(sizeof(b))){http_response_set_status(r,500);http_respond_string(r,"health overflow");return;}
     http_response_set_content_type(r,"application/json");http_respond_binary(r,b,n);
 }

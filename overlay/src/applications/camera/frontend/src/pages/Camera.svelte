@@ -56,7 +56,7 @@ async function apply(){busy=true;stop();try{const r=await fetch('/camera-tune',{
 onMount(()=>{readPower();readStats(true);readSD();readHealth();timer=setInterval(poll,2000);return()=>{disposed=true;clearInterval(timer);clearTimeout(retry);};});
 </script>
 <div class="camera">
-<h2>PotatoCam · OV7691 · TEST 6 160MHz</h2>
+<h2>PotatoCam · OV7691 · TEST 7 120MHz</h2>
 {#if playing}<img src={src} alt="Strumień kamery" width="640" height="480" on:error={failed}/>{/if}
 <div><button on:click={start} disabled={busy||playing||power.mode||powerBusy||[1,3,4].includes(sd.state)}>Podgląd</button> <button on:click={stop} disabled={busy||!playing}>Zatrzymaj (VLC)</button></div>
 <fieldset><legend>Ustawienia obrazu i transmisji</legend>
@@ -85,6 +85,8 @@ onMount(()=>{readPower();readStats(true);readSD();readHealth();timer=setInterval
 <fieldset><legend>Diagnostyka UART / temperatura</legend>
 <p>CPU {num(health.cpu_hz)/1e6} MHz · RAM {num(health.heap)} B · UART błędy {num(health.uart_fail)} · utracone bajty {num(health.uart_drop)} · restarty {num(health.uart_resets)}</p>
 <p>DPLL unlock {num(health.dpll_unlocks)} · IRQ {health.dpll_irq_enabled?'włączone':'wyłączone'} · ADC temperatury {rawTemp}</p>
+<p>Boot etap {num(health.boot_stage)} · main heartbeat {num(health.main_age_ms)/1000} s temu · WDT stale {num(health.watchdog_stale)}</p>
+<p>Boot RAW: charge 0x{num(health.boot_charge).toString(16)} · retention 0x{num(health.boot_retention).toString(16)} · clock 0x{num(health.boot_clock).toString(16)} · wdt 0x{num(health.boot_wdt).toString(16)}</p>
 <a href="/log.txt" target="_blank" rel="noreferrer">Log RAM (ostatnie 2 KiB)</a>
 <button on:click={()=>diagAction('uart-reset')}>Restart UART</button>
 <button on:click={()=>diagAction('temp-sample')}>Odczytaj ADC temperatury</button>

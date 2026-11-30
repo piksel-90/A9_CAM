@@ -4,6 +4,8 @@
 #include "platform/stdio.h"
 #include "platform/panic.h"
 #include "hardware/sctrl.h"
+#include "soc/sctrl.h"
+#include "soc/wdt.h"
 #include "hardware/wdt.h"
 #include "hardware/random.h"
 #include "utils/busy_wait.h"
@@ -24,14 +26,30 @@
 // Watchdog task
 
 static StaticTask_t wdtTaskTCB;
-static StackType_t  wdtTaskStack[48];
+static StackType_t wdtTaskStack[256];
+extern volatile TickType_t pc_main_heartbeat;
+extern volatile uint32_t pc_boot_stage;
+uint32_t pc_boot_charge=0,pc_boot_retention=0,pc_boot_clock=0,pc_boot_wdt=0;
+volatile uint32_t pc_watchdog_stale=0;
+static void boot_step(unsigned stage,const char *label){
+    pc_boot_stage=stage;
+    printf("[T7 boot] %u %s\r\n",stage,label);
+}
 
 static __dead2 void vTaskWdt(__unused void *pvParams) {
     wdt_down();
-    wdt_set(2000);
+    wdt_set(8000);
     wdt_up();
-
     for (;;) {
+        // Main service normally sleeps for up to 60 s. Allow 180 s for retries.
+        // Do not deliberately reset while an SD job owns the camera.
+        TickType_t age=xTaskGetTickCount()-pc_main_heartbeat;
+        if(age>=pdMS_TO_TICKS(180000)&&!camera_sd_busy()){
+            pc_watchdog_stale=1;
+            printf("[T7 watchdog] main service stalled; allowing watchdog reset\r\n");
+            // Do not spin or disable interrupts; WDT keeps its independent clock.
+            while(true)vTaskDelay(pdMS_TO_TICKS(1000));
+        }
         wdt_ping();
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
@@ -92,20 +110,27 @@ static __dead2 void vTaskShell(void *pvParams) {
 // TEST 5: synchronous bounded UART, no interrupt TX ring.
 
 int main() {
+    pc_boot_charge=hw_sctrl->charge_status.v;
+    pc_boot_retention=hw_sctrl->sw_retention.v;
+    pc_boot_clock=hw_sctrl->ctrl.v;
+    pc_boot_wdt=hw_wdt->ctrl.v;
     trng_enable();
     wdt_down();
-    wdt_set(2000);
+    wdt_set(8000);
 
     setvbuf(stdout, nullptr, _IONBF, 0);
     platform_stdio_init();
     // No TX ring: removes the queued-TX/IRQ dependency from camera logging.
     print_version();
-
+    printf("[T7 boot] raw charge=%08lx retention=%08lx clock=%08lx wdt=%08lx\r\n",
+        (unsigned long)pc_boot_charge,(unsigned long)pc_boot_retention,
+        (unsigned long)pc_boot_clock,(unsigned long)pc_boot_wdt);
+    boot_step(1,"sctrl init");
     sctrl_init();
-    // TEST 6: DPLL 480 MHz / 3, HCLK 80 MHz. No runtime clock switching.
-    sctrl_set_cpu_freq_hz(CPU_FREQ_160_MHZ);
-
+    boot_step(2,"set CPU 120 MHz");
+    sctrl_set_cpu_freq_hz(CPU_FREQ_120_MHZ);
     busy_wait_ms(10);
+    boot_step(3,"clock ready");
 
     // Outlives main() on the SVC stack: vTaskStartScheduler() never returns, so the
     // SVC stack pointer freezes below this frame and exception frames grow away
@@ -124,6 +149,7 @@ int main() {
     );
     // clang-format on
 
+    boot_step(4,"create services");
     main_task_start();
     status_led_start();
     keys_start();
@@ -141,6 +167,7 @@ int main() {
     // clang-format on
 
     xTaskCreate(uart_health,"uart_health",512,nullptr,tskIDLE_PRIORITY+1,nullptr);
+    boot_step(5,"scheduler start");
     vTaskStartScheduler();
 
     panic("Scheduler complete\r\n");
