@@ -119,7 +119,11 @@ static void add_diag(Metrics &m,const camera_diag_t &d){m.length+=d.length;m.mar
 static void serve_stream(__unused const http_request_t *req,http_response_t *response,void *user){
     auto *c=static_cast<Camera *>(user);Tuning t;
     taskENTER_CRITICAL();bool paused=g_power_mode!=PC_POWER_READY;bool busy=c->streaming;
-    if(!busy&&!paused)c->streaming=true;t=g_tune;taskEXIT_CRITICAL();
+    if (!busy && !paused) {
+        c->streaming = true;
+    }
+    t = g_tune;
+    taskEXIT_CRITICAL();
     if(paused||busy){http_response_set_status(response,503);http_respond_string(response,paused?"camera paused; use wake":"stream busy");return;}
     Metrics m{};unsigned q=t.quality;m.target=upper[q];
     if(start_video(c,t,q)){
