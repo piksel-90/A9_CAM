@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -59,6 +60,50 @@ static Tuning g_tune{2,1,1,0};
 static Metrics g_metrics{};
 struct Camera { alignas(4) uint8_t frame_buf[64]; alignas(8) uint8_t slots[3*32*1024]; bool streaming; };
 static Camera g_camera{};
+static unsigned g_power_mode=PC_POWER_READY;
+static uint32_t g_sleep_seconds=0;
+static TickType_t g_sleep_start=0;
+static bool g_sleep_armed=false;
+static bool sd_job=false,sd_recording=false;
+
+// All ownership and power transitions share the camera lock (FreeRTOS critical section).
+// The stream / recorder alone releases its DMA, sensor and file handles.
+bool camera_power_request(unsigned mode,uint32_t seconds){
+    if(mode>PC_POWER_SHUTDOWN || (mode==PC_POWER_SLEEP&&(seconds==0||seconds>86400)))return false;
+    taskENTER_CRITICAL();
+    if(mode==PC_POWER_READY&&g_power_mode!=PC_POWER_READY&&g_camera.streaming){
+        taskEXIT_CRITICAL();return false;
+    }
+    g_power_mode=mode;g_sleep_seconds=mode==PC_POWER_SLEEP?seconds:0;
+    g_sleep_armed=false;
+    if(mode!=PC_POWER_READY&&sd_job&&sd_recording)pc_record_cancel();
+    taskEXIT_CRITICAL();
+    return true;
+}
+CameraPowerState camera_power_status(){
+    CameraPowerState p{};
+    taskENTER_CRITICAL();
+    p.mode=g_power_mode;p.draining=(g_power_mode!=PC_POWER_READY&&g_camera.streaming)?1u:0u;
+    if(g_power_mode==PC_POWER_SLEEP){
+        uint32_t spent=g_sleep_armed?static_cast<uint32_t>((xTaskGetTickCount()-g_sleep_start)/configTICK_RATE_HZ):0u;
+        p.seconds_left=spent>=g_sleep_seconds?0u:g_sleep_seconds-spent;
+    }
+    taskEXIT_CRITICAL();
+    return p;
+}
+void camera_power_poll(){
+    taskENTER_CRITICAL();
+    if(g_power_mode==PC_POWER_SLEEP&&!g_camera.streaming){
+        if(!g_sleep_armed){g_sleep_start=xTaskGetTickCount();g_sleep_armed=true;}
+        if(static_cast<uint32_t>((xTaskGetTickCount()-g_sleep_start)/configTICK_RATE_HZ)>=g_sleep_seconds){
+            g_power_mode=PC_POWER_READY;g_sleep_armed=false;g_sleep_seconds=0;
+        }
+    }
+    taskEXIT_CRITICAL();
+}
+static bool power_paused(){
+    taskENTER_CRITICAL();bool paused=g_power_mode!=PC_POWER_READY;taskEXIT_CRITICAL();return paused;
+}
 static constexpr uint32_t lower[]={8*1024,12*1024,16*1024};
 static constexpr uint32_t upper[]={16*1024,24*1024,30*1024};
 static void publish(const Metrics &m) { taskENTER_CRITICAL(); g_metrics=m; taskEXIT_CRITICAL(); }
@@ -73,8 +118,9 @@ static bool start_video(Camera *c, const Tuning &t, unsigned q) {
 static void add_diag(Metrics &m,const camera_diag_t &d){m.length+=d.length;m.marker+=d.marker;m.buffer+=d.buffer;}
 static void serve_stream(__unused const http_request_t *req,http_response_t *response,void *user){
     auto *c=static_cast<Camera *>(user);Tuning t;
-    taskENTER_CRITICAL();bool busy=c->streaming;if(!busy)c->streaming=true;t=g_tune;taskEXIT_CRITICAL();
-    if(busy){http_response_set_status(response,503);http_respond_string(response,"stream busy");return;}
+    taskENTER_CRITICAL();bool paused=g_power_mode!=PC_POWER_READY;bool busy=c->streaming;
+    if(!busy&&!paused)c->streaming=true;t=g_tune;taskEXIT_CRITICAL();
+    if(paused||busy){http_response_set_status(response,503);http_respond_string(response,paused?"camera paused; use wake":"stream busy");return;}
     Metrics m{};unsigned q=t.quality;m.target=upper[q];
     if(start_video(c,t,q)){
         m.active=1;if(t.low_latency)m.nodelay=http_response_low_latency(response)?1u:0u;
@@ -84,6 +130,7 @@ static void serve_stream(__unused const http_request_t *req,http_response_t *res
         uint32_t previous_buf=0,previous_sent=0,previous_send_ms=0,good_windows=0;
         bool retried=false,running=true;Metrics total{};const char *reason="unknown";
         for(;;){
+            if(power_paused()){reason="power mode requested";break;}
             TickType_t now=xTaskGetTickCount();camera_diag_t d{};camera_stream_diag(&d);
             m.length=total.length+d.length;m.marker=total.marker+d.marker;m.buffer=total.buffer+d.buffer;m.elapsed=pdTICKS_TO_MS(now-begin);
             if(now-last_publish>=pdMS_TO_TICKS(500)){publish(m);last_publish=now;}
@@ -106,6 +153,7 @@ static void serve_stream(__unused const http_request_t *req,http_response_t *res
                     if(retried){reason="no frames after recovery";break;}
                     retried=true;++m.recoveries;camera_stream_stop();camera_stream_diag(&d);add_diag(total,d);camera_stop();running=false;
                     printf("[http] no frames; reset\r\n");
+                    if(power_paused()){reason="power mode requested";break;}
                     if(!start_video(c,t,q)){reason="recovery failed";break;}
                     running=true;last=xTaskGetTickCount();
                 }else vTaskDelay(1);
@@ -143,7 +191,6 @@ static void serve_camera_tune(const http_request_t *req,http_response_t *r,__unu
     taskENTER_CRITICAL();g_tune=t;taskEXIT_CRITICAL();http_response_set_content_type(r,"text/plain");http_respond_string(r,"applied to next stream; RAM only");
 }
 
-static bool sd_job=false,sd_recording=false;
 static Tuning sd_tune{};
 static void sd_worker(void *arg){
     auto *c=static_cast<Camera *>(arg);
@@ -168,11 +215,10 @@ static void sd_command(http_response_t *r,Camera *c,bool recording){
     pc_record_status_t s;pc_record_status(&s);
     if(recording&&!s.verified){http_response_set_status(r,400);http_respond_string(r,"read-only SD probe required first");return;}
     taskENTER_CRITICAL();
-    bool busy=c->streaming;
-    if(!busy){c->streaming=true;sd_job=true;sd_recording=recording;sd_tune=g_tune;}
+    bool busy=c->streaming,paused=g_power_mode!=PC_POWER_READY;
+    if(!busy&&!paused){c->streaming=true;sd_job=true;sd_recording=recording;sd_tune=g_tune;pc_record_prepare(recording);}
     taskEXIT_CRITICAL();
-    if(busy){http_response_set_status(r,503);http_respond_string(r,"stop HTTP/VLC stream first");return;}
-    pc_record_prepare(recording);
+    if(busy||paused){http_response_set_status(r,503);http_respond_string(r,paused?"camera paused; use wake":"stop HTTP/VLC stream first");return;}
     if(xTaskCreate(sd_worker,"sd_record",1024,c,tskIDLE_PRIORITY+2,nullptr)!=pdPASS){
         taskENTER_CRITICAL();sd_job=false;c->streaming=false;taskEXIT_CRITICAL();
         pc_record_task_failed();
@@ -243,6 +289,36 @@ static void serve_temp(__unused const http_request_t *req,http_response_t *r,__u
     if(count!=5){http_response_set_status(r,503);http_respond_string(r,"temperature ADC timeout");return;}
     char b[96];int n=snprintf(b,sizeof(b),"{\"raw\":%lu,\"samples\":%lu,\"calibrated\":false}",(unsigned long)(sum/count),(unsigned long)count);
     http_response_set_content_type(r,"application/json");http_respond_binary(r,b,n);
+}
+
+
+static void serve_power_status(__unused const http_request_t *req,http_response_t *r,__unused void *user){
+    CameraPowerState p=camera_power_status();
+    char b[128];
+    int n=snprintf(b,sizeof(b),"{\"mode\":%u,\"draining\":%u,\"seconds_left\":%u}",p.mode,p.draining,p.seconds_left);
+    http_response_set_content_type(r,"application/json");http_respond_binary(r,b,n);
+}
+static void respond_power(http_response_t *r,unsigned mode,uint32_t seconds){
+    if(!camera_power_request(mode,seconds)){
+        http_response_set_status(r,409);http_respond_string(r,"camera still stopping or invalid mode");return;
+    }
+    http_respond_string(r,mode==PC_POWER_READY?"camera ready; reconnect stream":"pause requested; check power status");
+}
+static void serve_standby(__unused const http_request_t *req,http_response_t *r,__unused void *user){respond_power(r,PC_POWER_STANDBY,0);}
+static void serve_wake(__unused const http_request_t *req,http_response_t *r,__unused void *user){respond_power(r,PC_POWER_READY,0);}
+static void serve_shutdown(__unused const http_request_t *req,http_response_t *r,__unused void *user){respond_power(r,PC_POWER_SHUTDOWN,0);}
+static void serve_sleep(const http_request_t *req,http_response_t *r,__unused void *user){
+    char b[6]={};
+    if(req->content_length==0||req->content_length>5||http_request_read_body(req,b,req->content_length)!=static_cast<int>(req->content_length)){
+        http_response_set_status(r,400);http_respond_string(r,"seconds 1..86400 required");return;
+    }
+    uint32_t sec=0;
+    for(unsigned i=0;i<req->content_length;i++){
+        if(b[i]<'0'||b[i]>'9'){http_response_set_status(r,400);http_respond_string(r,"seconds 1..86400 required");return;}
+        sec=sec*10u+static_cast<unsigned>(b[i]-'0');
+    }
+    if(sec==0||sec>86400){http_response_set_status(r,400);http_respond_string(r,"seconds 1..86400 required");return;}
+    respond_power(r,PC_POWER_SLEEP,sec);
 }
 
 #endif // CAMERA_I2C
@@ -553,6 +629,11 @@ void camera_web_start() {
         {"GET", "/log.txt", serve_log, nullptr},
         {"POST", "/uart-reset", serve_uart_reset, nullptr},
         {"POST", "/temp-sample", serve_temp, nullptr},
+        {"GET", "/power.json", serve_power_status, nullptr},
+        {"POST", "/standby", serve_standby, nullptr},
+        {"POST", "/wake", serve_wake, nullptr},
+        {"POST", "/shutdown", serve_shutdown, nullptr},
+        {"POST", "/sleep", serve_sleep, nullptr},
 #endif
         {nullptr, nullptr, nullptr, nullptr},
     };

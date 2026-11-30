@@ -10,6 +10,7 @@
 #include "utils/ring_buffer.h"
 
 #include "app/main_task.h"
+#include "app/camera_web.h"
 #include "app/keys.h"
 #include "app/status_led.h"
 #include "shell_handlers.h"
@@ -39,10 +40,15 @@ static __dead2 void vTaskWdt(__unused void *pvParams) {
 static void uart_health(void *arg) {
     (void)arg;
     uint32_t seen=pc_uart_failures();
+    unsigned interval=0;
     for(;;){
-        vTaskDelay(pdMS_TO_TICKS(10000));
-        uint32_t current=pc_uart_failures();
-        if(current!=seen){seen=current;pc_uart_recover();}
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        camera_power_poll();
+        if(++interval>=10){
+            interval=0;
+            uint32_t current=pc_uart_failures();
+            if(current!=seen){seen=current;pc_uart_recover();}
+        }
     }
 }
 /*-----------------------------------------------------------*/
@@ -96,8 +102,8 @@ int main() {
     print_version();
 
     sctrl_init();
-    // The vendor's Wi-Fi clocking: DCO at 180 MHz, AHB at 90 MHz. Runs from flash, so the bus clock may change here.
-    sctrl_set_cpu_freq_hz(CPU_FREQ_180_MHZ);
+    // TEST 6: DPLL 480 MHz / 3, HCLK 80 MHz. No runtime clock switching.
+    sctrl_set_cpu_freq_hz(CPU_FREQ_160_MHZ);
 
     busy_wait_ms(10);
 
